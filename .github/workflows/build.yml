@@ -121,7 +121,8 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
-          key: ${{ inputs.platform }}-${{ inputs.target }}-vulkan-v2
+          prefix-key: rust-portable-${{ hashFiles('frontend/src-tauri/build/windows-cpu.cmake', '.cargo/config.toml') }}
+          key: ${{ inputs.platform }}-${{ inputs.target }}-vulkan-v3
 
       - name: install dependencies (ubuntu 24.04)
         if: contains(inputs.platform, 'ubuntu-24.04')
@@ -605,6 +606,11 @@ jobs:
           releaseName: ${{ inputs.release-id && format('v{0}', steps.get-version.outputs.version) || '' }}
           releaseId: ${{ inputs.release-id }}
           args: ${{ inputs.build-args }} ${{ steps.build-features.outputs.features }}
+
+      - name: Check portable Windows CPU settings
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/check-windows-cpu.ps1 -Profile ${{ steps.build-profile.outputs.profile }}
 
       - name: Upload artifacts (macOS)
         if: inputs.upload-artifacts && contains(inputs.platform, 'macos')

@@ -857,6 +857,36 @@ mod tests {
     use super::*;
     use crate::audio::device_detection::InputDeviceKind::Unknown;
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires a local Parakeet INT8 model directory"]
+    async fn parakeet_recording_start_smoke() {
+        use crate::audio::devices::DeviceType as Role;
+        let dir = std::env::var_os("MEETPULSE_PARAKEET_DIR").unwrap();
+        for _ in 0..3 {
+            let mut model = crate::parakeet_engine::ParakeetModel::new(&dir, true).unwrap();
+            let state = RecordingState::new();
+            state.start_recording().unwrap();
+            let (send, _jobs) = mpsc::channel(64);
+            let (save, mut audio) = mpsc::unbounded_channel();
+            let mut manager = AudioPipelineManager::new();
+            manager.start(state.clone(), send, 0, 48000, Some(save),
+                "mic".into(), Unknown, "system".into(), Unknown).unwrap();
+            let mic = AudioCapture::new(Arc::new(AudioDevice::new("mic".into(), Role::Input)),
+                state.clone(), 44100, 1, DeviceType::Microphone, None);
+            let system = AudioCapture::new(Arc::new(AudioDevice::new("system".into(), Role::Output)),
+                state.clone(), 48000, 2, DeviceType::System, None);
+            for _ in 0..40 {
+                mic.process_audio_data(&[0.; 441]);
+                system.process_audio_data(&[0.; 960]);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(audio.try_recv().is_ok());
+            model.transcribe_samples(vec![0.; 16000]).unwrap();
+            state.stop_recording();
+            manager.stop().await.unwrap();
+        }
+    }
+
     // Set MEETPULSE_SPEECH_WAV to a clean recording beginning with at least
     // three seconds of speech. No transcription provider or hardware required.
     #[tokio::test]
