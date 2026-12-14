@@ -411,7 +411,11 @@ impl AudioStreamManager {
                 }
                 Err(e) => {
                     warn!("⚠️ Failed to create system audio stream: {}", e);
-                    // Don't fail if only system audio fails
+                    // A requested WASAPI endpoint must not silently become a
+                    // microphone-only recording or a false successful reconnect.
+                    if cfg!(target_os = "windows") {
+                        return Err(e.context(format!("Cannot capture system audio from {}", sys_device.name)));
+                    }
                 }
             }
         } else {

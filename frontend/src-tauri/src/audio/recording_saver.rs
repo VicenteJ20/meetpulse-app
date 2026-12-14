@@ -98,7 +98,19 @@ impl RecordingSaver {
     /// Add or update a structured transcript segment (upserts based on sequence_id)
     /// Also saves incrementally to disk
     pub fn add_transcript_segment(&self, segment: TranscriptSegment) {
-        if let Ok(mut segments) = self.transcript_segments.lock() {
+        Self::upsert(&self.transcript_segments, self.meeting_folder.as_ref(), segment);
+    }
+
+    // The manager leaves global state before the transcription queue drains.
+    // Keep only the session's transcript storage alive for the event listener.
+    pub(super) fn transcript_writer(&self) -> impl Fn(TranscriptSegment) + Send + 'static {
+        let shared = self.transcript_segments.clone();
+        let folder = self.meeting_folder.clone();
+        move |segment| Self::upsert(&shared, folder.as_ref(), segment)
+    }
+
+    fn upsert(shared: &Mutex<Vec<TranscriptSegment>>, folder: Option<&PathBuf>, segment: TranscriptSegment) {
+        if let Ok(mut segments) = shared.lock() {
             // Check if segment with same sequence_id exists (update it)
             if let Some(existing) = segments.iter_mut().find(|s| s.sequence_id == segment.sequence_id) {
                 *existing = segment.clone();
@@ -110,13 +122,16 @@ impl RecordingSaver {
                 info!("Added new transcript segment {} (seq: {}) - total segments: {}",
                       segment.id, segment.sequence_id, segments.len());
             }
+            // Independent sources can finish in a different order than they started.
+            segments.sort_by(|a, b| a.audio_start_time.total_cmp(&b.audio_start_time)
+                .then_with(|| a.sequence_id.cmp(&b.sequence_id)));
         } else {
             error!("Failed to lock transcript segments for adding segment {}", segment.id);
         }
 
         // NEW: Save incrementally to disk
-        if let Some(folder) = &self.meeting_folder {
-            if let Err(e) = self.write_transcripts_json(folder) {
+        if let Some(folder) = folder {
+            if let Err(e) = Self::write_transcripts_json(folder, shared) {
                 warn!("Failed to write incremental transcript update: {}", e);
             }
         }
@@ -277,9 +292,9 @@ impl RecordingSaver {
     }
 
     /// Write transcripts.json to disk (atomic write with temp file and validation)
-    fn write_transcripts_json(&self, folder: &PathBuf) -> Result<()> {
+    fn write_transcripts_json(folder: &PathBuf, shared: &Mutex<Vec<TranscriptSegment>>) -> Result<()> {
         // Clone segments to avoid holding lock during I/O
-        let segments_clone = if let Ok(segments) = self.transcript_segments.lock() {
+        let segments_clone = if let Ok(segments) = shared.lock() {
             segments.clone()
         } else {
             error!("Failed to lock transcript segments for writing");
@@ -375,6 +390,7 @@ impl RecordingSaver {
         let should_save_audio = self.incremental_saver.is_some();
 
         if !should_save_audio {
+            self.complete_metadata(recording_duration)?;
             info!("⚠️  No audio saver initialized (auto-save was disabled) - skipping audio finalization");
             info!("✅ Transcripts and metadata already saved incrementally");
             return Ok(None);
@@ -400,7 +416,7 @@ impl RecordingSaver {
 
         // Save final transcripts.json with validation
         if let Some(folder) = &self.meeting_folder {
-            if let Err(e) = self.write_transcripts_json(folder) {
+            if let Err(e) = Self::write_transcripts_json(folder, &self.transcript_segments) {
                 error!("❌ Failed to write final transcripts: {}", e);
                 return Err(format!("Failed to save transcripts: {}", e));
             }
@@ -414,28 +430,7 @@ impl RecordingSaver {
             info!("✅ Transcripts saved and verified at: {}", transcript_path.display());
         }
 
-        // Update metadata to completed status with actual recording duration
-        if let (Some(folder), Some(mut metadata)) = (&self.meeting_folder, self.metadata.clone()) {
-            metadata.status = "completed".to_string();
-            metadata.completed_at = Some(chrono::Utc::now().to_rfc3339());
-
-            // Use actual recording duration from RecordingState (more accurate than transcript segments)
-            // Falls back to last transcript segment if duration not provided
-            metadata.duration_seconds = recording_duration.or_else(|| {
-                if let Ok(segments) = self.transcript_segments.lock() {
-                    segments.last().map(|seg| seg.audio_end_time)
-                } else {
-                    None
-                }
-            });
-
-            if let Err(e) = self.write_metadata(folder, &metadata) {
-                error!("❌ Failed to update metadata to completed: {}", e);
-                return Err(format!("Failed to update metadata: {}", e));
-            }
-
-            info!("✅ Metadata updated with duration: {:?}s", metadata.duration_seconds);
-        }
+        self.complete_metadata(recording_duration)?;
 
         // Emit save event with audio and transcript paths
         let save_event = serde_json::json!({
@@ -464,6 +459,33 @@ impl RecordingSaver {
         self.meeting_folder.as_ref()
     }
 
+    fn complete_metadata(&self, recording_duration: Option<f64>) -> Result<(), String> {
+        // Update metadata to completed status with actual recording duration
+        if let (Some(folder), Some(mut metadata)) = (&self.meeting_folder, self.metadata.clone()) {
+            metadata.status = "completed".to_string();
+            metadata.completed_at = Some(chrono::Utc::now().to_rfc3339());
+
+            // Use actual recording duration from RecordingState (more accurate than transcript segments)
+            // Falls back to the latest end time if duration not provided
+            metadata.duration_seconds = recording_duration.or_else(|| {
+                if let Ok(segments) = self.transcript_segments.lock() {
+                    segments.iter().map(|seg| seg.audio_end_time).reduce(f64::max)
+                } else {
+                    None
+                }
+            });
+
+            if let Err(e) = self.write_metadata(folder, &metadata) {
+                error!("❌ Failed to update metadata to completed: {}", e);
+                return Err(format!("Failed to update metadata: {}", e));
+            }
+
+            info!("✅ Metadata updated with duration: {:?}s", metadata.duration_seconds);
+        }
+
+        Ok(())
+    }
+
     /// Get accumulated transcript segments (for reload sync)
     pub fn get_transcript_segments(&self) -> Vec<TranscriptSegment> {
         if let Ok(segments) = self.transcript_segments.lock() {
@@ -482,5 +504,33 @@ impl RecordingSaver {
 impl Default for RecordingSaver {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod transcript_tests {
+    use super::*;
+
+    #[test]
+    fn late_results_are_ordered_by_capture_and_keep_both_speakers() {
+        let saver = RecordingSaver::new();
+        let write = saver.transcript_writer();
+        for (sequence_id, start, source) in [(0_u64, 3., "me"), (1, 2., "team"), (2, 3., "team")] {
+            write(TranscriptSegment {
+                id: sequence_id.to_string(),
+                sequence_id,
+                text: "Hello".into(),
+                display_time: String::new(),
+                audio_start_time: start,
+                audio_end_time: start + 2.,
+                duration: 2.,
+                confidence: 1.,
+                speaker: Some(source.into()),
+            });
+        }
+        let saved = saver.get_transcript_segments();
+        assert_eq!(saved.iter().map(|s| s.sequence_id).collect::<Vec<_>>(), [1, 0, 2]);
+        assert_eq!(saved[1].speaker.as_deref(), Some("me"));
+        assert_eq!(saved[2].speaker.as_deref(), Some("team"));
     }
 }
