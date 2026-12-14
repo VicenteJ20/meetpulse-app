@@ -101,7 +101,17 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-pnpm-store-
 
+      # ort-sys rc.10 assumes the pre-1.100 Cargo OUT_DIR layout when copying DirectML.dll.
+      - name: Install Windows Rust toolchain compatible with ort-sys
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=1.99.1" >> $env:GITHUB_ENV
+
       - name: install Rust stable
+        if: runner.os != 'Windows'
         uses: dtolnay/rust-toolchain@stable
         with:
           # Only aarch64-apple-darwin for Apple Silicon (no Intel support)
