@@ -1,0 +1,3 @@
+[env]
+# whisper-rs-sys 0.11 forwards CMAKE_* variables to CMake, but not GGML_*.
+CMAKE_PROJECT_INCLUDE = { value = "frontend/src-tauri/build/windows-cpu.cmake", relative = true }
