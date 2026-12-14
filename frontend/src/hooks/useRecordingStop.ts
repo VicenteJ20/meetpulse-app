@@ -76,6 +76,7 @@ export function useRecordingStop(
 
   // Promise to track recording-stopped event data (fixes race condition with recording-stop-complete)
   const recordingStoppedDataRef = useRef<Promise<void> | null>(null);
+  const activeDurationRef = useRef<number | null>(null);
 
   // Set up recording-stopped listener for meeting navigation
   useEffect(() => {
@@ -88,10 +89,12 @@ export function useRecordingStop(
           message: string;
           folder_path?: string;
           meeting_name?: string;
+          active_duration?: number | null;
         }>('recording-stopped', async (event) => {
           // Create promise that resolves when sessionStorage is set (prevents race condition)
           recordingStoppedDataRef.current = (async () => {
             const { folder_path, meeting_name } = event.payload;
+            activeDurationRef.current = event.payload.active_duration ?? null;
 
             // Store folder_path and meeting_name for later use in handleRecordingStop
             if (folder_path) {
@@ -241,6 +244,8 @@ export function useRecordingStop(
 
         // Get fresh transcript state (ALL transcripts including late ones)
         const freshTranscripts = [...transcriptsRef.current];
+        const activeDuration = activeDurationRef.current;
+        activeDurationRef.current = null;
 
         // Get folder_path and meeting_name from recording-stopped event
         const folderPath = sessionStorage.getItem('last_recording_folder_path');
@@ -368,13 +373,10 @@ export function useRecordingStop(
           }, 2000);
           // Track meeting completion analytics
           try {
-            // Calculate meeting duration from transcript timestamps
-            let durationSeconds = 0;
-            if (freshTranscripts.length > 0 && freshTranscripts[0].audio_start_time !== undefined) {
-              // Use audio_end_time of last transcript if available
-              const lastTranscript = freshTranscripts[freshTranscripts.length - 1];
-              durationSeconds = lastTranscript.audio_end_time || lastTranscript.audio_start_time || 0;
-            }
+            // Overlapping speakers may finish out of order. Silence counts as active time.
+            const durationSeconds = activeDuration ?? freshTranscripts.reduce(
+              (end, t) => Math.max(end, t.audio_end_time ?? t.audio_start_time ?? 0), 0
+            );
 
             // Calculate word count
             const transcriptWordCount = freshTranscripts

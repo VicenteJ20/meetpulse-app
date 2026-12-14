@@ -29,8 +29,13 @@ pub struct ContinuousVadProcessor {
     in_speech: bool,
     processed_samples: usize,
     speech_start_sample: usize,
+    history: VecDeque<f32>,
     // State tracking for smart logging
     last_logged_state: bool,
+}
+
+fn absolute_start_sample(timestamp_ms: usize) -> usize {
+    timestamp_ms * 16
 }
 
 impl ContinuousVadProcessor {
@@ -88,6 +93,7 @@ impl ContinuousVadProcessor {
             in_speech: false,
             processed_samples: 0,
             speech_start_sample: 0,
+            history: VecDeque::with_capacity(16000),
             // Initialize state tracking
             last_logged_state: false,
         })
@@ -247,9 +253,13 @@ impl ContinuousVadProcessor {
                         self.last_logged_state = true;
                     }
                     self.in_speech = true;
-                    // Use 16000 (VAD processing rate) since processed_samples counts 16kHz samples
-                    self.speech_start_sample = self.processed_samples + (timestamp_ms * 16000 / 1000);
+                    // Silero timestamps are absolute within this session, including
+                    // pre-roll. Restore that prefix for continuous and forced splits.
+                    let start = absolute_start_sample(timestamp_ms);
+                    let prefix = self.processed_samples.saturating_sub(start).min(self.history.len());
+                    self.speech_start_sample = self.processed_samples - prefix;
                     self.current_speech.clear();
+                    self.current_speech.extend(self.history.iter().skip(self.history.len() - prefix));
                     self.emitted_continuous_chunk = false;
                 }
                 VadTransition::SpeechEnd { start_timestamp_ms, end_timestamp_ms, samples } => {
@@ -273,7 +283,7 @@ impl ContinuousVadProcessor {
                     };
 
                     if !speech_samples.is_empty() {
-                        let end_sample = self.processed_samples + chunk.len();
+                        let end_sample = self.speech_start_sample + speech_samples.len();
                         let segment = SpeechSegment {
                             samples: speech_samples,
                             start_timestamp_ms: (self.speech_start_sample as f64 / 16000.0) * 1000.0,
@@ -318,6 +328,10 @@ impl ContinuousVadProcessor {
             }
         }
 
+        // One second covers pre-roll, minimum speech and frame lookahead.
+        let discard = (self.history.len() + chunk.len()).saturating_sub(16000);
+        self.history.drain(..discard);
+        self.history.extend(chunk);
         self.processed_samples += chunk.len();
         Ok(())
     }
@@ -450,6 +464,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silero_time_is_already_relative_to_the_session() {
+        for minute in [3, 5, 40, 90] {
+            assert_eq!(absolute_start_sample(minute * 60_000), minute * 60 * 16_000);
+        }
+    }
 
     /// Generate synthetic speech-like audio with alternating speech/silence
     fn generate_test_audio_with_speech(duration_seconds: f32, sample_rate: u32) -> Vec<f32> {

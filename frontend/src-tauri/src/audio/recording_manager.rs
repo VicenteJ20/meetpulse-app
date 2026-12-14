@@ -69,6 +69,12 @@ impl RecordingManager {
     ) -> Result<mpsc::Receiver<TranscriptionJob>> {
         info!("Starting recording manager (auto_save: {})", auto_save);
 
+        if microphone_device.as_ref().is_some_and(|d| d.device_type != super::devices::DeviceType::Input)
+            || system_device.as_ref().is_some_and(|d| d.device_type != super::devices::DeviceType::Output)
+        {
+            return Err(anyhow::anyhow!("Selected audio device does not match its capture role"));
+        }
+
         // Set up transcription channel
         // Bound cloud/local transcription backlog. The async pipeline applies
         // backpressure instead of allowing an unbounded queue to exhaust memory.
@@ -126,7 +132,12 @@ impl RecordingManager {
 
         // Start audio streams - they send RAW unmixed chunks to pipeline for mixing
         // Pipeline handles mixing and distribution to both recording and transcription
-        self.stream_manager.start_streams(microphone_device.clone(), system_device.clone(), None).await?;
+        if let Err(error) = self.stream_manager
+            .start_streams(microphone_device.clone(), system_device.clone(), None).await
+        {
+            self.cleanup_without_save().await;
+            return Err(error);
+        }
 
         // Start device monitoring to detect disconnects
         if let Some(ref mut monitor) = self.device_monitor {
@@ -231,14 +242,12 @@ impl RecordingManager {
     /// Stop recording streams without saving (for use when waiting for transcription)
     pub async fn stop_streams_only(&mut self) -> Result<()> {
         info!("Stopping recording streams only");
+        self.state.stop_recording();
 
         // Stop device monitoring
         if let Some(ref mut monitor) = self.device_monitor {
             monitor.stop_monitoring().await;
         }
-
-        // Stop recording state first
-        self.state.stop_recording();
 
         // Stop audio streams
         if let Err(e) = self.stream_manager.stop_streams() {
@@ -254,40 +263,14 @@ impl RecordingManager {
         Ok(())
     }
 
-    /// Stop streams and force immediate pipeline flush to process all accumulated audio
+    /// Drain capture and both detectors before waiting for transcription workers.
     pub async fn stop_streams_and_force_flush(&mut self) -> Result<()> {
-        info!("🚀 Stopping recording streams with IMMEDIATE pipeline flush");
-
-        // CRITICAL: Stop device monitor FIRST to prevent continuous WASAPI polling on Windows
-        // This fixes the slow shutdown issue where device enumeration runs for 90+ seconds
-        if let Some(ref mut monitor) = self.device_monitor {
-            info!("Stopping device monitor first...");
-            monitor.stop_monitoring().await;
-        }
-
-        // Stop recording state first - this clears device references
-        self.state.stop_recording();
-
-        // Stop audio streams immediately
-        if let Err(e) = self.stream_manager.stop_streams() {
-            error!("Error stopping audio streams: {}", e);
-        }
-
-        // CRITICAL: Force pipeline to flush ALL accumulated audio before stopping
-        debug!("💨 Forcing pipeline to flush accumulated audio immediately");
-        if let Err(e) = self.pipeline_manager.force_flush_and_stop().await {
-            error!("Error during force flush: {}", e);
-        }
-
-        // CRITICAL: Full cleanup to release all Arc references and resources
-        // This ensures microphone is released even if Drop is delayed
+        self.stop_streams_only().await?;
         self.state.cleanup();
-
-        info!("✅ Recording streams stopped with immediate flush completed");
         Ok(())
     }
 
-    /// Save recording after transcription is complete
+    /// Save after the transcription queue has drained.
     pub async fn save_recording_only<R: tauri::Runtime>(&mut self, app: &tauri::AppHandle<R>) -> Result<()> {
         debug!("Saving recording with transcript chunks");
 
@@ -437,6 +420,10 @@ impl RecordingManager {
         self.recording_saver.set_meeting_name(name);
     }
 
+    pub(super) fn transcript_writer(&self) -> impl Fn(super::recording_saver::TranscriptSegment) + Send + 'static {
+        self.recording_saver.transcript_writer()
+    }
+
     /// Add a structured transcript segment to be saved later
     pub fn add_transcript_segment(&self, segment: super::recording_saver::TranscriptSegment) {
         self.recording_saver.add_transcript_segment(segment);
@@ -504,9 +491,12 @@ impl RecordingManager {
         // List current devices
         let available_devices = list_audio_devices().await?;
 
-        // Find the device by name
+        let expected = match device_type {
+            DeviceMonitorType::Microphone => super::devices::DeviceType::Input,
+            DeviceMonitorType::SystemAudio => super::devices::DeviceType::Output,
+        };
         let device = available_devices.iter()
-            .find(|d| d.name == device_name)
+            .find(|d| d.name == device_name && d.device_type == expected)
             .cloned();
 
         if let Some(device) = device {

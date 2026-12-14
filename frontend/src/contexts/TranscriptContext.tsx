@@ -471,16 +471,19 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
 
       // Check if this transcript already exists
       const exists = prev.some(
-        t => t.text === update.text && t.timestamp === update.timestamp
+        t => t.sequence_id === update.sequence_id
       );
       if (exists) {
         console.log('🚫 Duplicate transcript detected, skipping:', update.text.substring(0, 30) + '...');
         return prev;
       }
 
-      // Add new transcript and sort by sequence_id to maintain order
+      // An overlapping speaker can finish first.
       const updated = [...prev, newTranscript];
-      const sorted = updated.sort((a, b) => (a.sequence_id || 0) - (b.sequence_id || 0));
+      const sorted = updated.sort((a, b) =>
+        (a.audio_start_time ?? a.chunk_start_time ?? 0) - (b.audio_start_time ?? b.chunk_start_time ?? 0)
+        || (a.sequence_id ?? 0) - (b.sequence_id ?? 0)
+      );
 
       console.log('✅ Added new transcript. New count:', sorted.length);
       console.log('📝 Latest transcript:', {
